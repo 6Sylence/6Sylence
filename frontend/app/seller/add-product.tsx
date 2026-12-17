@@ -40,6 +40,30 @@ export default function AddProduct() {
   const [originalPrice, setOriginalPrice] = useState('');
   const [stock, setStock] = useState('');
   const [categoryId, setCategoryId] = useState('');
+  const [brief, setBrief] = useState('');
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiDraft, setAiDraft] = useState<any>(null);
+
+  const handleGenerate = async () => {
+    if (brief.trim().length < 3) {
+      Alert.alert('IA', 'Describe brevemente lo que quieres vender');
+      return;
+    }
+    setAiLoading(true);
+    try {
+      const draft = await api.generateListing(brief.trim());
+      setAiDraft(draft);
+      setTitle(draft.title);
+      setDescription(draft.description);
+      setPrice(String(draft.suggested_price));
+      setCategoryId(draft.category_id);
+      if (!stock) setStock('1');
+    } catch (e: any) {
+      Alert.alert('IA', 'No se pudo generar la ficha. Inténtalo de nuevo.');
+    } finally {
+      setAiLoading(false);
+    }
+  };
 
   const { data: categories } = useQuery({
     queryKey: ['categories'],
@@ -48,10 +72,18 @@ export default function AddProduct() {
 
   const createMutation = useMutation({
     mutationFn: api.createProduct,
-    onSuccess: () => {
+    onSuccess: (created: any) => {
       queryClient.invalidateQueries({ queryKey: ['seller', 'products'] });
       queryClient.invalidateQueries({ queryKey: ['products'] });
-      Alert.alert('Éxito', 'Producto creado correctamente', [
+      const status = created?.moderation_status;
+      const reasons = (created?.moderation_reasons || []).join('\n');
+      const message =
+        status === 'rejected'
+          ? `La moderación IA ha bloqueado el producto:\n${reasons}`
+          : status === 'needs_review'
+          ? `Producto guardado. Queda pendiente de revisión:\n${reasons}`
+          : 'Producto publicado correctamente';
+      Alert.alert(status === 'approved' ? 'Éxito' : 'Moderación', message, [
         { text: 'OK', onPress: () => router.back() },
       ]);
     },
@@ -86,6 +118,10 @@ export default function AddProduct() {
       category_id: categoryId,
       stock: parseInt(stock) || 0,
       images: [],
+      tags: aiDraft?.tags,
+      condition: aiDraft?.condition,
+      attributes: aiDraft?.attributes,
+      ai_generated: !!aiDraft,
     });
   };
 
@@ -122,6 +158,36 @@ export default function AddProduct() {
         behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
       >
         <ScrollView style={styles.content} showsVerticalScrollIndicator={false}>
+          {/* AI listing generator */}
+          <View style={styles.aiBox}>
+            <View style={styles.aiHeader}>
+              <Ionicons name="sparkles" size={18} color={COLORS.gold} />
+              <Text style={styles.aiTitle}>Crea la ficha con IA</Text>
+            </View>
+            <TextInput
+              style={[styles.input, styles.aiInput]}
+              placeholder="Ej.: Bici de carretera talla M, usada 1 año, cambio Shimano 105, 450 €"
+              placeholderTextColor={COLORS.gray}
+              value={brief}
+              onChangeText={setBrief}
+              multiline
+              textAlignVertical="top"
+            />
+            <TouchableOpacity style={styles.aiBtn} onPress={handleGenerate} disabled={aiLoading}>
+              {aiLoading ? (
+                <ActivityIndicator color={COLORS.white} />
+              ) : (
+                <Text style={styles.aiBtnText}>Generar ficha</Text>
+              )}
+            </TouchableOpacity>
+            {aiDraft?.missing_info?.length > 0 && (
+              <Text style={styles.aiHint}>Te falta: {aiDraft.missing_info.join(' · ')}</Text>
+            )}
+            {aiDraft && (
+              <Text style={styles.aiHint}>Revisa y edita los campos: se publicará marcado como contenido asistido por IA.</Text>
+            )}
+          </View>
+
           {/* Title */}
           <View style={styles.inputGroup}>
             <Text style={styles.label}>Título *</Text>
@@ -244,6 +310,13 @@ export default function AddProduct() {
 }
 
 const styles = StyleSheet.create({
+  aiBox: { backgroundColor: COLORS.primary, borderRadius: 14, padding: 14, marginBottom: 20 },
+  aiHeader: { flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 10 },
+  aiTitle: { color: COLORS.white, fontSize: 16, fontWeight: '700' },
+  aiInput: { minHeight: 70, backgroundColor: COLORS.white },
+  aiBtn: { backgroundColor: COLORS.accent, borderRadius: 10, paddingVertical: 12, alignItems: 'center', marginTop: 10 },
+  aiBtnText: { color: COLORS.white, fontWeight: '700' },
+  aiHint: { color: COLORS.gold, fontSize: 12, marginTop: 8 },
   container: {
     flex: 1,
     backgroundColor: COLORS.primary,

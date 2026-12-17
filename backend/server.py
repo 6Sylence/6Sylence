@@ -11,6 +11,8 @@ import uuid
 from datetime import datetime, timezone, timedelta
 import httpx
 
+from ai_agents import AIEngine, SHOPPING_TOOLS, SUPPORT_TOOLS
+
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
@@ -18,6 +20,12 @@ load_dotenv(ROOT_DIR / '.env')
 mongo_url = os.environ['MONGO_URL']
 client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ['DB_NAME']]
+
+# AI engine (agentes que gestionan el marketplace)
+ai = AIEngine(db)
+
+# Publicly visible products: not blocked by AI moderation (legacy products have no status)
+PUBLIC_FILTER = {"moderation_status": {"$nin": ["rejected", "needs_review"]}}
 
 # Stripe
 STRIPE_API_KEY = os.environ.get('STRIPE_API_KEY', 'sk_test_emergent')
@@ -74,6 +82,12 @@ class Product(BaseModel):
     rating: float = 0.0
     review_count: int = 0
     featured: bool = False
+    tags: List[str] = []
+    condition: Optional[str] = None
+    attributes: Dict[str, str] = {}
+    ai_generated: bool = False  # AI Act art. 50: contenido generado por IA etiquetado
+    moderation_status: str = "approved"  # approved | needs_review | rejected
+    moderation_reasons: List[str] = []
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 class ProductCreate(BaseModel):
@@ -84,6 +98,10 @@ class ProductCreate(BaseModel):
     category_id: str
     images: List[str] = []
     stock: int = 0
+    tags: List[str] = []
+    condition: Optional[str] = None
+    attributes: Dict[str, str] = {}
+    ai_generated: bool = False
 
 class Review(BaseModel):
     review_id: str = Field(default_factory=lambda: f"rev_{uuid.uuid4().hex[:12]}")
@@ -317,7 +335,7 @@ async def get_products(
     skip: int = 0
 ):
     """Get products with filters"""
-    query = {}
+    query = dict(PUBLIC_FILTER)
     if category_id:
         query["category_id"] = category_id
     if search:
@@ -338,7 +356,7 @@ async def get_products(
 @api_router.get("/products/{product_id}")
 async def get_product(product_id: str):
     """Get single product"""
-    product = await db.products.find_one({"product_id": product_id}, {"_id": 0})
+    product = await db.products.find_one({"product_id": product_id, **PUBLIC_FILTER}, {"_id": 0})
     if not product:
         raise HTTPException(status_code=404, detail="Product not found")
     return product
@@ -363,11 +381,22 @@ async def create_product(product: ProductCreate, request: Request):
         category_id=product.category_id,
         category_name=category["name"],
         images=product.images,
-        stock=product.stock
+        stock=product.stock,
+        tags=product.tags,
+        condition=product.condition,
+        attributes=product.attributes,
+        ai_generated=product.ai_generated,
     )
-    
-    await db.products.insert_one(product_data.model_dump())
-    return product_data.model_dump()
+    doc = product_data.model_dump()
+
+    # Moderación automática por IA antes de publicar
+    verdict = await ai.moderate_listing(doc, actor_id=user.user_id)
+    doc["moderation_status"] = verdict["decision"]
+    doc["moderation_reasons"] = verdict["reasons"]
+
+    await db.products.insert_one(doc.copy())
+    doc["moderation"] = verdict
+    return doc
 
 @api_router.put("/products/{product_id}")
 async def update_product(product_id: str, updates: dict, request: Request):
@@ -383,9 +412,16 @@ async def update_product(product_id: str, updates: dict, request: Request):
     # Only allow certain fields to be updated
     allowed_fields = ["title", "description", "price", "original_price", "images", "stock", "featured"]
     update_data = {k: v for k, v in updates.items() if k in allowed_fields}
-    
+
+    response = {"message": "Product updated"}
+    if any(k in update_data for k in ("title", "description", "price")):
+        verdict = await ai.moderate_listing({**product, **update_data}, actor_id=user.user_id)
+        update_data["moderation_status"] = verdict["decision"]
+        update_data["moderation_reasons"] = verdict["reasons"]
+        response["moderation"] = verdict
+
     await db.products.update_one({"product_id": product_id}, {"$set": update_data})
-    return {"message": "Product updated"}
+    return response
 
 @api_router.delete("/products/{product_id}")
 async def delete_product(product_id: str, request: Request):
@@ -494,14 +530,20 @@ async def add_to_cart(request: Request):
     product_id = body.get("product_id")
     quantity = body.get("quantity", 1)
     
-    # Check product exists and has stock
-    product = await db.products.find_one({"product_id": product_id}, {"_id": 0})
+    await add_item_to_cart(user.user_id, product_id, quantity)
+    return {"message": "Added to cart"}
+
+async def add_item_to_cart(user_id: str, product_id: str, quantity: int):
+    """Shared by the cart endpoint and the AI shopping assistant."""
+    if not isinstance(quantity, int) or quantity < 1:
+        raise HTTPException(status_code=400, detail="Invalid quantity")
+    product = await db.products.find_one({"product_id": product_id, **PUBLIC_FILTER}, {"_id": 0})
     if not product:
         raise HTTPException(status_code=404, detail="Product not found")
     if product["stock"] < quantity:
         raise HTTPException(status_code=400, detail="Not enough stock")
-    
-    cart = await db.carts.find_one({"user_id": user.user_id})
+
+    cart = await db.carts.find_one({"user_id": user_id})
     
     if cart:
         # Check if product already in cart
@@ -516,20 +558,19 @@ async def add_to_cart(request: Request):
             cart["items"].append({"product_id": product_id, "quantity": quantity})
         
         await db.carts.update_one(
-            {"user_id": user.user_id},
+            {"user_id": user_id},
             {"$set": {"items": cart["items"], "updated_at": datetime.now(timezone.utc)}}
         )
     else:
         # Create new cart
         new_cart = {
             "cart_id": f"cart_{uuid.uuid4().hex[:12]}",
-            "user_id": user.user_id,
+            "user_id": user_id,
             "items": [{"product_id": product_id, "quantity": quantity}],
             "updated_at": datetime.now(timezone.utc)
         }
         await db.carts.insert_one(new_cart)
     
-    return {"message": "Added to cart"}
 
 @api_router.post("/cart/update")
 async def update_cart_item(request: Request):
@@ -823,6 +864,135 @@ async def get_seller_stats(request: Request):
         "total_orders": o_stats.get("total_orders", 0),
         "total_revenue": round(o_stats.get("total_revenue", 0), 2)
     }
+
+# ==================== AI AGENTS ====================
+
+class ListingRequest(BaseModel):
+    brief: str = Field(min_length=3, max_length=4000)
+    image_base64: Optional[str] = None
+    image_media_type: str = "image/jpeg"
+
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=4000)
+    conversation_id: Optional[str] = None
+
+def _public_product(p: dict) -> dict:
+    return {k: p.get(k) for k in ("product_id", "title", "price", "original_price", "rating",
+                                  "review_count", "stock", "category_name", "condition")}
+
+def shopping_handlers(user: Optional[User]) -> Dict[str, object]:
+    async def search_products(args):
+        query = dict(PUBLIC_FILTER)
+        terms = [t for t in (args.get("query") or "").split() if len(t) > 1]
+        if terms:
+            import re as _re
+            pattern = "|".join(_re.escape(t) for t in terms)
+            query["$or"] = [{"title": {"$regex": pattern, "$options": "i"}},
+                            {"description": {"$regex": pattern, "$options": "i"}},
+                            {"tags": {"$regex": pattern, "$options": "i"}}]
+        if args.get("max_price") is not None:
+            query["price"] = {"$lte": float(args["max_price"])}
+        if args.get("category_id"):
+            query["category_id"] = args["category_id"]
+        found = await db.products.find(query, {"_id": 0}).sort("rating", -1).limit(8).to_list(8)
+        return [_public_product(p) for p in found]
+
+    async def get_product_tool(args):
+        p = await db.products.find_one({"product_id": args["product_id"], **PUBLIC_FILTER}, {"_id": 0})
+        if not p:
+            raise ValueError("Producto no encontrado")
+        reviews = await db.reviews.find({"product_id": p["product_id"]},
+                                        {"_id": 0, "rating": 1, "comment": 1}).limit(5).to_list(5)
+        return {**_public_product(p), "description": p.get("description"), "seller_name": p.get("seller_name"),
+                "tags": p.get("tags", []), "attributes": p.get("attributes", {}), "reviews": reviews}
+
+    async def list_categories(_args):
+        return await db.categories.find({}, {"_id": 0, "category_id": 1, "name": 1}).to_list(100)
+
+    async def get_cart_tool(_args):
+        if not user:
+            raise ValueError("El usuario no ha iniciado sesión")
+        cart = await db.carts.find_one({"user_id": user.user_id}, {"_id": 0}) or {"items": []}
+        return cart.get("items", [])
+
+    async def add_to_cart_tool(args):
+        if not user:
+            raise ValueError("El usuario debe iniciar sesión para usar el carrito")
+        await add_item_to_cart(user.user_id, args["product_id"], int(args["quantity"]))
+        return {"ok": True, "product_id": args["product_id"], "quantity": args["quantity"]}
+
+    return {"search_products": search_products, "get_product": get_product_tool,
+            "list_categories": list_categories, "get_cart": get_cart_tool, "add_to_cart": add_to_cart_tool}
+
+def support_handlers(user: User) -> Dict[str, object]:
+    async def get_my_orders(_args):
+        orders = await db.orders.find({"user_id": user.user_id}, {"_id": 0}).sort("created_at", -1).to_list(20)
+        return [{"order_id": o["order_id"], "status": o["status"], "total": o["total"],
+                 "created_at": o.get("created_at"), "items": len(o.get("items", []))} for o in orders]
+
+    async def get_order_tool(args):
+        o = await db.orders.find_one({"order_id": args["order_id"], "user_id": user.user_id}, {"_id": 0})
+        if not o:
+            raise ValueError("Pedido no encontrado en la cuenta de este usuario")
+        return o
+
+    async def escalate(args):
+        ticket = {"ticket_id": f"tkt_{uuid.uuid4().hex[:10]}", "user_id": user.user_id,
+                  "order_id": args.get("order_id") or None, "reason": args.get("reason", "")[:2000],
+                  "status": "open", "created_at": datetime.now(timezone.utc)}
+        await db.support_tickets.insert_one(ticket.copy())
+        return {"ticket_id": ticket["ticket_id"], "status": "open"}
+
+    return {"get_my_orders": get_my_orders, "get_order": get_order_tool, "escalate_to_human": escalate}
+
+@api_router.get("/ai/status")
+async def ai_status():
+    """Which AI provider is active (anthropic | heuristic)"""
+    return {"provider": ai.provider, "model": ai.model if ai.provider == "anthropic" else "heuristic-v1",
+            "agents": ["listing", "moderation", "pricing", "shopping", "support"]}
+
+@api_router.post("/ai/listing/generate")
+async def ai_generate_listing(body: ListingRequest, request: Request):
+    """Seller describes the item in free text (and optional photo); AI drafts the full listing"""
+    user = await require_seller(request)
+    draft = await ai.generate_listing(body.brief, user.user_id, body.image_base64, body.image_media_type)
+    draft["moderation_preview"] = await ai.moderate_listing(
+        {"title": draft["title"], "description": draft["description"], "price": draft["suggested_price"]},
+        actor_id=user.user_id)
+    return draft
+
+@api_router.post("/ai/pricing/{product_id}")
+async def ai_price(product_id: str, request: Request):
+    """Price recommendation for one of the seller's products"""
+    user = await require_seller(request)
+    product = await db.products.find_one({"product_id": product_id}, {"_id": 0})
+    if not product:
+        raise HTTPException(status_code=404, detail="Product not found")
+    if product["seller_id"] != user.user_id:
+        raise HTTPException(status_code=403, detail="Not your product")
+    return await ai.recommend_price(product, actor_id=user.user_id)
+
+@api_router.post("/ai/assistant/chat")
+async def ai_shopping_chat(body: ChatRequest, request: Request):
+    """Conversational shopping assistant (anonymous allowed; cart actions need login)"""
+    user = await get_current_user(request)
+    return await ai.chat("shopping", user.user_id if user else None, body.message,
+                         body.conversation_id, SHOPPING_TOOLS, shopping_handlers(user))
+
+@api_router.post("/ai/support/chat")
+async def ai_support_chat(body: ChatRequest, request: Request):
+    """After-sales support agent (orders, returns, escalation to a human)"""
+    user = await require_auth(request)
+    return await ai.chat("support", user.user_id, body.message, body.conversation_id,
+                         SUPPORT_TOOLS, support_handlers(user))
+
+@api_router.get("/ai/decisions")
+async def ai_decisions(request: Request, limit: int = 50):
+    """Audit trail of AI decisions that affect the current user (transparency, DSA/AI Act)"""
+    user = await require_auth(request)
+    limit = max(1, min(limit, 200))
+    return await db.ai_decisions.find({"actor_id": user.user_id}, {"_id": 0}) \
+        .sort("created_at", -1).limit(limit).to_list(limit)
 
 # ==================== SEED DATA ====================
 
