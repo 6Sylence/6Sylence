@@ -2,6 +2,7 @@ import axios from 'axios';
 import Constants from 'expo-constants';
 
 const BASE_URL = process.env.EXPO_PUBLIC_BACKEND_URL || '';
+const AI_TIMEOUT = 120000;
 
 const axiosInstance = axios.create({
   baseURL: BASE_URL,
@@ -66,6 +67,10 @@ export const api = {
     category_id: string;
     images?: string[];
     stock?: number;
+    tags?: string[];
+    condition?: string;
+    attributes?: Record<string, string>;
+    ai_generated?: boolean;
   }) => {
     const response = await axiosInstance.post('/api/products', product);
     return response.data;
@@ -156,6 +161,44 @@ export const api = {
 
   getSellerStats: async () => {
     const response = await axiosInstance.get('/api/seller/stats');
+    return response.data;
+  },
+
+  // AI agents (las llamadas de IA pueden tardar más que el timeout por defecto)
+  getAIStatus: async () => {
+    const response = await axiosInstance.get('/api/ai/status');
+    return response.data;
+  },
+
+  generateListing: async (brief: string, imageBase64?: string) => {
+    const response = await axiosInstance.post(
+      '/api/ai/listing/generate',
+      { brief, image_base64: imageBase64 },
+      { timeout: AI_TIMEOUT },
+    );
+    return response.data;
+  },
+
+  getPriceRecommendation: async (productId: string) => {
+    const response = await axiosInstance.post(`/api/ai/pricing/${productId}`, {}, { timeout: AI_TIMEOUT });
+    return response.data;
+  },
+
+  assistantChat: async (message: string, conversationId?: string) => {
+    const response = await axiosInstance.post(
+      '/api/ai/assistant/chat',
+      { message, conversation_id: conversationId },
+      { timeout: AI_TIMEOUT },
+    );
+    return response.data;
+  },
+
+  supportChat: async (message: string, conversationId?: string) => {
+    const response = await axiosInstance.post(
+      '/api/ai/support/chat',
+      { message, conversation_id: conversationId },
+      { timeout: AI_TIMEOUT },
+    );
     return response.data;
   },
 
